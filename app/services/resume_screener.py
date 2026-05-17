@@ -7,6 +7,8 @@ import google.generativeai as genai
 from typing import Dict, Any
 from dotenv import load_dotenv
 
+from app.services.embedding_service import embed_text
+
 # Dùng override=True để chắc chắn lấy giá trị mới nhất trong file .env
 load_dotenv(override=True)
 
@@ -167,21 +169,17 @@ JSON structure:
             
             # Combine extracted data to form a unified text representation for embedding
             text_for_embedding = f"Title: {result_json.get('current_title', '')}. Skills: {', '.join(result_json.get('skills', []))}. Summary: {result_json.get('summary', '')}"
-            
-            # 3. Generate Embedding using Gemini 'gemini-embedding-001'
-            embedding_model = 'models/gemini-embedding-001'
-            embedding_result = genai.embed_content(
-                model=embedding_model,
-                content=text_for_embedding,
-                task_type="retrieval_document"
-            )
-            
+
+            # 3. Generate Embedding via shared embedding_service (Redis-cached).
+            #    Same text + model -> cache HIT, no Gemini call.
+            embedding = embed_text(text_for_embedding)
+
             return {
                 "skills": result_json.get("skills", []),
                 "experience_years": int(result_json.get("experience_years", 0)),
                 "current_title": result_json.get("current_title", ""),
                 "summary": result_json.get("summary", ""),
-                "embedding": embedding_result.get('embedding', [])
+                "embedding": embedding,
             }
 
         except Exception as e:

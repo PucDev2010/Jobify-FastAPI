@@ -5,10 +5,13 @@ from app.schemas import (
     EvaluateInterviewRequest, EvaluateInterviewResponse,
     ParseResumeRequest, ParseResumeResponse,
     GenerateEmbeddingRequest, GenerateEmbeddingResponse,
+    RecommendJobsRequest, RecommendJobsResponse,
 )
 # from app.services.fraud_detector import fraud_detector
 from app.services.resume_screener import resume_screener
 from app.services.interview_evaluator import interview_evaluator
+from app.services.job_recommender import job_recommender
+from app.services.embedding_service import embed_text
 from app.core.security import get_api_key
 
 router = APIRouter()
@@ -82,34 +85,49 @@ async def parse_resume(request: ParseResumeRequest, api_key: str = Depends(get_a
 async def generate_embedding(request: GenerateEmbeddingRequest, api_key: str = Depends(get_api_key)):
     """
     Generates a vector embedding for the given text.
+
+    Results are cached in Redis (key = sha256 of model + task_type + text)
+    for `EMBEDDING_CACHE_TTL_SECONDS` (default 30 days), so repeated calls
+    for the same content do not hit the Gemini API.
     """
     try:
-        import os
-        import google.generativeai as genai
-        from dotenv import load_dotenv
-        
-        # Force load .env from the current directory or parent directory
-        load_dotenv(override=True)
-        
-        gemini_api_key = os.getenv("GEMINI_API_KEY")
-        if not gemini_api_key:
-            print("WARNING: GEMINI_API_KEY is not set in environment!")
-            raise ValueError("GEMINI_API_KEY is missing. Please check your .env file.")
-            
-        genai.configure(api_key=gemini_api_key)
-
-        # Truncate text to avoid token limit errors (gemini embeddings max tokens)
-        text_to_embed = request.text
-        if len(text_to_embed) > 5000:
-            text_to_embed = text_to_embed[:5000]
-
-        embedding_result = genai.embed_content(
-            model='models/gemini-embedding-001',
-            content=text_to_embed,
-            task_type="retrieval_document"
-        )
-        return GenerateEmbeddingResponse(embedding=embedding_result.get('embedding', []))
+        embedding = embed_text(request.text)
+        return GenerateEmbeddingResponse(embedding=embedding)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     except Exception as e:
         import traceback
         traceback.print_exc()
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to generate embedding: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to generate embedding: {str(e)}",
+        )
+
+
+@router.post("/recommend-jobs", response_model=RecommendJobsResponse)
+async def recommend_jobs(request: RecommendJobsRequest, api_key: str = Depends(get_api_key)):
+    """
+    Tier-3 of the hybrid recommendation pipeline:
+    Takes a candidate profile + a list of N pre-filtered jobs (already ranked
+    by pgvector cosine similarity in NestJS) and asks Gemini to RE-RANK the
+    top K with natural-language reasoning (in Vietnamese) for each pick.
+
+    Falls back to the upstream vector order if the LLM call fails so the
+    caller always gets a usable list.
+    """
+    try:
+        result = job_recommender.recommend(
+            candidate=request.candidate,
+            jobs=request.jobs,
+            top_k=request.top_k,
+        )
+        return RecommendJobsResponse(**result)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to re-rank recommendations: {str(e)}",
+        )
